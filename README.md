@@ -11,7 +11,7 @@
 
 A hub-and-spoke network architecture for the **ShopNow** e-commerce platform: every byte of internet traffic, inbound and outbound, is inspected by **AWS Network Firewall** in a central **Hub VPC**, while the application tier (**Auto Scaling Group** of EC2 instances) and the **Multi-AZ RDS** database live in a **fully private Spoke VPC** reachable only through **AWS Transit Gateway**. An **internal Network Load Balancer** with **static private IP addresses** fronts the Auto Scaling Group inside the Spoke VPC, so the load balancers in the Hub always reach the current instances, including new ones launched by scale-out events. The edge is fronted by **Amazon CloudFront** protected by **AWS WAF**.
 
-> Built and documented by **Marwan Hassan** as a hands-on AWS networking project (Task 8: Centralized Ingress, Egress & Inspection). The full assignment brief is preserved in [`docs/`](docs/).
+> Built and documented by **Marwan Hassan** as a hands-on AWS networking project focused on centralized ingress, egress, and inspection. A related guided lab brief covering hub-and-spoke networking with Network Firewall is kept in [`docs/`](docs/) for reference.
 
 ---
 
@@ -49,7 +49,7 @@ Design goals:
 2. Keep application servers and the database in an isolated, fully private Spoke VPC.
 3. Inspect all internet ingress and egress with AWS Network Firewall.
 4. Publish the web app at Layer 7 with an Application Load Balancer.
-5. Publish the partner API at Layer 4 with a Network Load Balancer using static Elastic IPs.
+5. Publish TCP services at Layer 4 through a Network Load Balancer with static IP addresses.
 6. Run a highly available, auto-scaling application tier with a Multi-AZ database.
 7. Allow administration only through a Bastion Host, and outbound internet only through a NAT Gateway, both inspected by the firewall.
 
@@ -69,8 +69,7 @@ Services intentionally **not** used: Amazon S3, AWS CloudFormation, Amazon Event
 | Hub | Internet Gateway | Main-VPC | Internet entry/exit point (hub only) |
 | Hub | AWS Network Firewall | Firewall Subnet | Inspects all traffic entering/leaving through the IGW |
 | Hub | Application Load Balancer | ALB-1a / ALB-1b | HTTPS traffic for web users, path-based routing |
-| Hub | Network Load Balancer (internet-facing) | ALB-1a / ALB-1b | TCP 8443 for partners, one static Elastic IP per AZ |
-| Spoke | Network Load Balancer (internal) | Spoke-App subnets | Static private IPs fronting the ASG; the fixed targets for the Hub load balancers |
+| Spoke | Network Load Balancer (internal) | Spoke-App subnets | Static private IPs fronting the ASG; the fixed targets for the Hub ALB |
 | Hub | NAT Gateway | NAT Subnet | Controlled outbound internet for the Spoke VPC |
 | Hub | Bastion Host | Bastion Subnet | Only administrative SSH entry point, with Elastic IP |
 | Regional | AWS Transit Gateway | Region | Connects Hub and Spoke, Appliance Mode enabled |
@@ -86,10 +85,7 @@ Services intentionally **not** used: Amazon S3, AWS CloudFormation, Amazon Event
 **Inbound - web user:**
 User → CloudFront → WAF → Internet Gateway → Network Firewall → ALB → Transit Gateway → NLB → EC2 (ASG)
 
-The ALB's target group points at the internal NLB's two static private IPs (one per AZ). The NLB's target groups use the Instance target type with the ASG attached, so instances launched or terminated by the ASG are registered and deregistered automatically - the ALB always sees the current fleet.
-
-**Inbound - partner:**
-Partner (approved IP) → Internet Gateway → Network Firewall → NLB (static Elastic IPs) → Transit Gateway → internal NLB → EC2 (ASG, TCP 8443)
+The ALB's target group points at the internal NLB's two static private IPs (one per AZ). The NLB's target group uses the Instance target type with the ASG attached, so instances launched or terminated by the ASG are registered and deregistered automatically. The ALB targets only the NLB's fixed IPs, so it does not need updating when the fleet scales.
 
 **Inbound - administrator:**
 Admin (approved IP) → Internet Gateway → Network Firewall → Bastion Host → Transit Gateway → EC2 (SSH)
@@ -111,8 +107,8 @@ Return traffic follows the reverse path through the **same firewall endpoint** (
 | Hub-TGW-1b | 10.0.2.0/28 | AZ-b | TGW attachment |
 | NAT Subnet | 10.0.3.0/28 | AZ-a | Public (NAT Gateway) |
 | Firewall Subnet | 10.0.4.0/28 | AZ-a | Network Firewall endpoint |
-| ALB-1a | 10.0.10.0/24 | AZ-a | Public, hosts ALB + NLB nodes |
-| ALB-1b | 10.0.11.0/24 | AZ-b | Public, hosts ALB + NLB nodes |
+| ALB-1a | 10.0.10.0/24 | AZ-a | Public, hosts ALB nodes |
+| ALB-1b | 10.0.11.0/24 | AZ-b | Public, hosts ALB nodes |
 | Bastion Subnet | 10.0.12.0/28 | AZ-b | Public (Bastion + Elastic IP) |
 
 ### Spoke VPC - `Spoke-VPC` `10.1.0.0/16`
@@ -163,7 +159,6 @@ User Data installs and starts a web server (Nginx) that:
 
 - Listens on **TCP 80** and serves a page showing the instance hostname and Availability Zone.
 - Serves a JSON response on the path **`/api`** (path-based routing target).
-- Listens on **TCP 8443** to simulate the partner API.
 
 Package installation in User Data succeeds only through the NAT Gateway and the Network Firewall, which doubles as a validation of the outbound path.
 
@@ -182,7 +177,7 @@ RDS is not reachable from the internet, from the Bastion Host, or from the load 
 
 ### Load Balancers
 
-Three load balancers, three distinct roles. The Network Load Balancer is the key piece: it is the only load balancer that provides **static IP addresses**, and in this design it is what lets the ALB reach a constantly changing Auto Scaling fleet.
+Two load balancers, two distinct roles. The Network Load Balancer is the key piece: it provides **static IP addresses**, and in this design it is what gives the ALB a stable target in front of a constantly changing Auto Scaling fleet.
 
 **Network Load Balancer (internal, Spoke VPC) - the static-IP anchor in front of the ASG**
 
@@ -191,7 +186,7 @@ Three load balancers, three distinct roles. The Network Load Balancer is the key
 | Scheme | Internal |
 | Subnets | Spoke-App1-Subnet-1a and Spoke-App2-Subnet-1b |
 | IP addresses | One static private IP per AZ, fixed for the lifetime of the load balancer |
-| Listeners | TCP 80 (web) and TCP 8443 (partner API) |
+| Listeners | TCP 80 (web) |
 | Target Groups | **Instance target type**, the ASG is attached, registration and deregistration are automatic |
 | Cross-Zone Load Balancing | Enabled |
 
@@ -205,22 +200,11 @@ Three load balancers, three distinct roles. The Network Load Balancer is the key
 | Routing | Path-based: `/` and `/api` |
 | Security Group | ALB-SG |
 
-**Network Load Balancer (internet-facing, Hub VPC) - partner API**
+Why the chain is ALB → internal NLB → ASG:
 
-| Item | Value |
-|---|---|
-| Subnets | ALB-1a and ALB-1b |
-| Elastic IPs | One per subnet: the static public IPs partners whitelist |
-| Listener | TCP 8443 |
-| Target Group | **IP target type**, TCP 8443, targets = the static private IPs of the internal NLB (across the Transit Gateway) |
-| Cross-Zone Load Balancing | Enabled |
-| Security Group | NLB-SG (different from ALB-SG) |
-
-Why the chain is ALB / partner-NLB → internal NLB → ASG:
-
-- The Hub load balancers and the ASG instances live in different VPCs across the Transit Gateway, so their target groups **must** use the IP target type, not Instance target type.
-- An Auto Scaling Group **cannot** register instances in an IP-type target group automatically, so pointing the ALB directly at instance IPs would mean re-registering targets by hand after every scale-out.
-- The internal NLB solves both sides at once: it presents **static IPs** the Hub load balancers can target once, while its own Instance-type target groups track the ASG automatically.
+- The ALB in the Hub VPC and the ASG instances in the Spoke VPC are in different VPCs across the Transit Gateway, so the ALB target group uses the **IP target type**.
+- IP targets are registered manually and do not follow the Auto Scaling Group. If the ALB pointed directly at instance IPs, new instances launched by scale-out would not receive traffic until their IPs were registered by hand.
+- The internal NLB solves this: it presents **static private IPs** that the ALB targets once, while its own Instance-type target group tracks the ASG automatically.
 
 ---
 
@@ -233,11 +217,10 @@ The Network Firewall endpoint is deployed in the **Firewall Subnet (10.0.4.0/28)
 | # | Direction | Source | Destination | Protocol / Port | Action |
 |---|---|---|---|---|---|
 | 1 | Inbound | Any | ALB-1a / ALB-1b subnets | TCP 443 | Allow |
-| 2 | Inbound | Approved partner IPs | ALB-1a / ALB-1b subnets (NLB) | TCP 8443 | Allow |
-| 3 | Inbound | Approved admin IP | Bastion Subnet | TCP 22 | Allow |
-| 4 | Inbound | Any | Any other destination | Any | Deny + Alert |
-| 5 | Outbound | Spoke-VPC (10.1.0.0/16) | Approved domains (e.g. `.amazonaws.com`, OS package repos) | HTTP / HTTPS | Allow |
-| 6 | Outbound | Spoke-VPC (10.1.0.0/16) | All other domains | HTTP / HTTPS | Deny + Alert |
+| 2 | Inbound | Approved admin IP | Bastion Subnet | TCP 22 | Allow |
+| 3 | Inbound | Any | Any other destination | Any | Deny + Alert |
+| 4 | Outbound | Spoke-VPC (10.1.0.0/16) | Approved domains (e.g. `.amazonaws.com`, OS package repos) | HTTP / HTTPS | Allow |
+| 5 | Outbound | Spoke-VPC (10.1.0.0/16) | All other domains | HTTP / HTTPS | Deny + Alert |
 
 Key properties:
 
@@ -299,18 +282,15 @@ Least-privilege rules. Security Groups cannot reference other Security Groups ac
 |---|---|---|---|
 | ALB-SG | Inbound | TCP 443 | 0.0.0.0/0 |
 | ALB-SG | Outbound | TCP 80 | 10.1.0.0/16 |
-| NLB-SG | Inbound | TCP 8443 | Approved partner IPs |
-| NLB-SG | Outbound | TCP 8443 | 10.1.0.0/16 |
 | Bastion-SG | Inbound | TCP 22 | Approved admin IP only |
 | Bastion-SG | Outbound | TCP 22 | 10.1.0.0/16 |
-| App-SG | Inbound | TCP 80 | 10.0.10.0/24, 10.0.11.0/24 (LB subnets) |
-| App-SG | Inbound | TCP 8443 | 10.0.10.0/24, 10.0.11.0/24 (LB subnets) |
+| App-SG | Inbound | TCP 80 | 10.0.10.0/24, 10.0.11.0/24 (ALB subnets) |
 | App-SG | Inbound | TCP 22 | 10.0.12.0/28 (Bastion Subnet) |
 | App-SG | Outbound | TCP 3306 (or 5432) | RDS-SG |
 | App-SG | Outbound | TCP 80 / 443 | 0.0.0.0/0 (controlled by the Network Firewall) |
 | RDS-SG | Inbound | TCP 3306 (or 5432) | App-SG only |
 
-The internal NLB preserves the client IP address toward its instance targets, so the ASG instances still see the Hub load balancer node IPs (10.0.10.0/24 and 10.0.11.0/24) as the source, which is what the App-SG inbound rules allow. If a security group is attached to the internal NLB itself, allow TCP 80 and 8443 from those same Hub LB subnets.
+The internal NLB preserves the client IP address toward its instance targets, so the ASG instances still see the Hub ALB node IPs (10.0.10.0/24 and 10.0.11.0/24) as the source, which is what the App-SG inbound rules allow. If a security group is attached to the internal NLB itself, allow TCP 80 from those same Hub ALB subnets.
 
 Security Groups must not unintentionally block traffic the Network Firewall is expected to allow, including load balancer health checks.
 
@@ -318,17 +298,17 @@ Security Groups must not unintentionally block traffic the Network Firewall is e
 
 ## Implementation Guide
 
-High-level build order, condensed from the lab brief in [`docs/`](docs/):
+High-level build order, based on the lab brief:
 
 1. **Network**: create Main-VPC and Spoke-VPC in one Region across two AZs, with the subnets from [Network Design](#network-design).
 2. **Internet Gateway**: create and attach to Main-VPC only.
 3. **Transit Gateway**: create the TGW, disable default association/propagation, attach both VPCs, enable Appliance Mode on the hub attachment, and build the Spoke-RT / Hub-RT route tables.
 4. **Network Firewall**: create the firewall in the Firewall Subnet, the strict-order policy, and the stateful rule groups; enable Alert and Flow logging to CloudWatch Logs.
-5. **NAT Gateway + Elastic IPs**: NAT Gateway in the NAT Subnet; Elastic IPs for the Bastion and the NLB.
+5. **NAT Gateway + Elastic IPs**: NAT Gateway in the NAT Subnet; Elastic IP for the Bastion.
 6. **Bastion Host**: AL2023 t3.micro with an Elastic IP, SSH restricted to the admin IP.
 7. **Application tier**: Launch Template (AL2023, t3.micro, private IP, User Data web server) and ASG (2/2/4, CPU 50% target tracking) across the two app subnets, attached to the internal NLB target groups so instance registration is automatic.
 8. **Database**: Multi-AZ RDS in the RDS subnets, encrypted, public access disabled.
-9. **Load balancers**: create the internal NLB first (Spoke app subnets, static private IPs, listeners TCP 80 and 8443, Instance-type target groups with the ASG attached). Then the internet-facing ALB (443, path-based `/` and `/api`) and the internet-facing NLB (TCP 8443, one Elastic IP per AZ, cross-zone enabled), both with IP-type target groups pointing at the internal NLB's static private IPs. Verify all targets are Healthy.
+9. **Load balancers**: create the internal NLB first (Spoke app subnets, static private IPs, listener TCP 80, Instance-type target group with the ASG attached). Then the internet-facing ALB (443, path-based `/` and `/api`) with an IP-type target group pointing at the internal NLB's static private IPs. Verify all targets are Healthy.
 10. **Route tables**: wire every route table from [Routing Design](#routing-design), including the IGW edge association, so all paths traverse the firewall symmetrically.
 11. **Security groups**: apply the matrix from [Security Groups](#security-groups).
 12. **Monitoring**: CloudWatch Logs, VPC Flow Logs on both VPCs, the ASG CPU alarm, and one dashboard.
@@ -343,7 +323,7 @@ No S3 bucket is used; everything stays in CloudWatch:
 
 - Network Firewall **Alert logs** and **Flow logs** to CloudWatch Logs.
 - **VPC Flow Logs** on Main-VPC and Spoke-VPC to CloudWatch Logs.
-- ALB and both NLBs' metrics: request count, healthy host count, active flow count, processed bytes. The internal NLB's healthy host count is the quickest signal that ASG instances are registered and serving.
+- ALB and NLB metrics: request count, healthy host count, active flow count, processed bytes. The internal NLB's healthy host count is the quickest signal that ASG instances are registered and serving.
 - A CloudWatch **alarm on ASG average CPU** that triggers the scale-out policy.
 - One **dashboard** showing: firewall dropped/passed packets, ALB request count and target response time, NLB active flow count and healthy hosts, ASG CPU and instance count, RDS CPU and database connections.
 
@@ -354,12 +334,11 @@ No S3 bucket is used; everything stays in CloudWatch:
 | # | Test | Expected result | Status |
 |---|---|---|---|
 | 1 | Open the ALB DNS name; refresh; open `/api` | Page shows instance hostname; responses alternate between AZ-a and AZ-b; `/api` returns the JSON response | To complete: attach evidence |
-| 2 | Connect to NLB on TCP 8443 from an approved partner IP, then from any other IP | Approved IP succeeds; any other IP is blocked; NLB has static Elastic IPs in both AZs | To complete: attach evidence |
-| 3 | SSH to the Bastion from the approved admin IP, then from another IP; then SSH Bastion → EC2 | Admin IP succeeds; other IP blocked; Bastion reaches the private instance | To complete: attach evidence |
-| 4 | From a Spoke EC2 instance: package update; `curl` an approved domain; `curl` a non-approved domain | Update succeeds; approved domain succeeds; non-approved domain blocked; instances have no public IPs | To complete: attach evidence |
-| 5 | Connect to the RDS endpoint from an app instance, then from the Bastion | App instance succeeds; Bastion blocked; RDS Multi-AZ with public access disabled | To complete: attach evidence |
-| 6 | Stop one EC2 instance; generate CPU load | Target groups mark it Unhealthy and keep serving; the CloudWatch alarm fires and the ASG launches a new instance, which registers with the internal NLB automatically and starts serving through the ALB with no manual target registration | To complete: attach evidence |
-| 7 | Review firewall policy, rule groups, and CloudWatch logs | Allowed traffic forwarded; blocked traffic denied and logged; ingress and egress pass through the firewall endpoint; return traffic follows the intended path | To complete: attach evidence |
+| 2 | SSH to the Bastion from the approved admin IP, then from another IP; then SSH Bastion → EC2 | Admin IP succeeds; other IP blocked; Bastion reaches the private instance | To complete: attach evidence |
+| 3 | From a Spoke EC2 instance: package update; `curl` an approved domain; `curl` a non-approved domain | Update succeeds; approved domain succeeds; non-approved domain blocked; instances have no public IPs | To complete: attach evidence |
+| 4 | Connect to the RDS endpoint from an app instance, then from the Bastion | App instance succeeds; Bastion blocked; RDS Multi-AZ with public access disabled | To complete: attach evidence |
+| 5 | Stop one EC2 instance; generate CPU load | Target groups mark it Unhealthy and keep serving; the CloudWatch alarm fires and the ASG launches a new instance, which registers with the internal NLB automatically and starts serving through the ALB with no manual target registration | To complete: attach evidence |
+| 6 | Review firewall policy, rule groups, and CloudWatch logs | Allowed traffic forwarded; blocked traffic denied and logged; ingress and egress pass through the firewall endpoint; return traffic follows the intended path | To complete: attach evidence |
 
 ### Evidence checklist (deliverables)
 
@@ -369,12 +348,12 @@ No S3 bucket is used; everything stays in CloudWatch:
 - [ ] All VPC route tables, including the IGW edge route table
 - [ ] Network Firewall configuration, policy and stateful rule groups
 - [ ] ALB configuration: listener, rules, target group health
-- [ ] NLB configuration: public NLB Elastic IPs and listeners, internal NLB static IPs, target group health and ASG attachment
+- [ ] NLB configuration: internal NLB static IPs, listener, target group health and ASG attachment
 - [ ] Auto Scaling Group, Launch Template and scaling policy
 - [ ] RDS configuration: Multi-AZ, encryption, public access disabled
 - [ ] EC2 instances and security groups
 - [ ] Firewall Manager policy and compliance status
-- [ ] Successful and blocked tests (web, partner TCP, SSH, outbound, database)
+- [ ] Successful and blocked tests (web, SSH, outbound, database)
 - [ ] CloudWatch Logs showing firewall activity, and the dashboard
 - [ ] CloudFront distribution and WAF Web ACL configuration
 
@@ -382,31 +361,28 @@ No S3 bucket is used; everything stays in CloudWatch:
 
 ## How the NLB Solves the ASG / IP Target Group Limitation
 
-An Auto Scaling Group **cannot automatically register instances in an IP-type target group**, and IP-type targets are mandatory for any load balancer whose targets live in another VPC across the Transit Gateway. Pointing the Hub load balancers directly at the ASG instance IPs would mean registering new IPs by hand after every scale-out, and the ALB would never see the new instances on its own.
+Targets in a different VPC, reached across the Transit Gateway, must be registered in an **IP-type target group**. IP targets are registered manually and do not follow the Auto Scaling Group, whereas **Instance-type** target groups register and deregister ASG instances automatically. In this design the ALB in the Hub therefore cannot track scale-out instances in the Spoke directly: new instance IPs would have to be added by hand.
 
-The **internal NLB** is the piece that closes this gap:
+The **internal NLB** closes this gap:
 
-- Each NLB node gets a **static private IP** that never changes for the lifetime of the load balancer. The ALB and the partner-facing NLB target those fixed IPs once, and never need an update when the fleet changes.
-- The internal NLB's own target groups use the **Instance target type** with the ASG attached, so every instance the ASG launches or terminates is registered and deregistered automatically.
-- Health checks run at the NLB, so only healthy instances receive traffic, and a failed instance stops receiving traffic in seconds.
+- Each NLB node gets a **static private IP** that stays the same for the lifetime of the load balancer. The ALB targets those fixed IPs once and needs no update when the fleet changes.
+- The internal NLB's own target group uses the **Instance target type** with the ASG attached, so every instance the ASG launches or terminates is registered and deregistered automatically.
+- Health checks run at the NLB, so only healthy instances receive traffic.
 
-The same static-IP property serves the partner API: the internet-facing NLB in the Hub binds one **Elastic IP per AZ**, the fixed public addresses partners whitelist.
-
-In production this pattern can be extended with additional listeners and cross-zone load balancing, or replaced by placing the load balancers in the same VPC as the targets so Instance-type target groups can be used directly.
+In production, the alternative is to place the load balancer in the same VPC as the targets so Instance-type target groups can be used directly.
 
 ---
 
 ## Repository Structure
 
 ```
-shopnow-hub-and-spoke/
+Hub-And-Spoke/
 ├── README.md
 ├── docs/
-│   └── task-8-centralized-ingress-egress-inspection.docx   # original lab brief
+│   └── supporting guided lab brief
 └── images/
     ├── banner.png
-    ├── architecture-diagram.jpg                            # original session diagram
-    └── architecture-diagram-redrawn.png                    # redrawn clean version
+    └── architecture-diagram.jpg                                   # architecture diagram
 ```
 
 ---
@@ -424,10 +400,11 @@ Do not expose SSH private keys, database passwords, or other credentials in scre
 Details that exist in the AWS account but are not captured in the source documents yet. To be filled from the live environment:
 
 1. CloudFront distribution settings (origin, behaviors, TLS) and the WAF Web ACL rules.
-2. The approved partner IP ranges and admin IP used in the firewall rules and security groups (publish redacted).
-3. The exact approved outbound domain list in rule 5.
-4. Console evidence for each deliverable in the checklist above, and the test results for Tests 1-7.
+2. The approved admin IP used in the firewall rules and security groups (publish redacted).
+3. The exact approved outbound domain list in rule 4.
+4. Console evidence for each deliverable in the checklist above, and the test results for Tests 1-6.
 5. AWS Region and resource names/IDs used in the build (publish redacted where sensitive).
+6. Partner access: the brief describes partners needing static public IPs, which the single internal NLB does not provide. The partner path is not documented in this build.
 
 ---
 
